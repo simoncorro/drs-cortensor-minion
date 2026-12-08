@@ -1,0 +1,24 @@
+# Secrets
+.env
+.env.*
+
+# Local state and logs
+data/
+logs/
+STOP
+*.log
+*.jsonl
+*.lock
+*.tmp
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
