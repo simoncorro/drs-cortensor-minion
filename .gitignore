@@ -10,6 +10,8 @@ STOP
 *.jsonl
 *.lock
 *.tmp
+*.bak
+*.corrupt-*
 
 # Python
 __pycache__/

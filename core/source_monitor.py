@@ -17,6 +17,8 @@ from pathlib import Path
 
 from config.settings import load_settings
 
+from . import store
+
 if os.name == "nt":
     import msvcrt
 else:
@@ -130,18 +132,11 @@ def run_loop(name, cycle, settings, once=False):
 
 
 def load_json(path, default):
-    try:
-        return json.loads(Path(path).read_text("utf-8"))
-    except (OSError, ValueError):
-        return default
+    return store.load_json(path, default)
 
 
 def save_json(path, value):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(value, indent=2), "utf-8")
-    os.replace(tmp, path)  # a killed process never leaves half a file
+    store.atomic_write_json(path, value)  # fsync + os.replace + .bak; see core.store
 
 
 def digest(body):
