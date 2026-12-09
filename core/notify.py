@@ -7,6 +7,7 @@ from .watchdog import Watchdog
 
 TIMEOUT = 8
 ALERT_DEADLINE = 10  # hard cap, DNS included
+_WATCHDOG = Watchdog(max_abandoned=2)  # shared: a dead Telegram can strand 2 threads in total, not 1 per alert
 
 
 def configured(settings):
@@ -26,7 +27,7 @@ def alert(settings, text, notify=send_telegram, log=None):
     if not configured(settings):
         return False
     try:
-        Watchdog(max_abandoned=1).run(lambda: notify(settings, text[:3500]), ALERT_DEADLINE)
+        _WATCHDOG.run(lambda: notify(settings, text[:3500]), ALERT_DEADLINE)
         return True
     except Exception as err:  # type only: the text can contain the URL with the token
         (log or logging.getLogger("notify")).warning("Telegram failed: %s", type(err).__name__)

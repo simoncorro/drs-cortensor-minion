@@ -7,7 +7,9 @@ import argparse
 import hashlib
 import http.client
 import json
+import collections
 import logging
+import logging.handlers
 import os
 import re
 import signal
@@ -32,6 +34,8 @@ else:
 TIMEOUT = 8
 BACKOFF = (1, 2, 4, 8)
 MAX_BYTES = 5 * 1024 * 1024
+LOG_MAX_BYTES = 5 * 1024 * 1024  # per file; with 2 backups a daemon never uses more than ~15 MB of log
+LOG_BACKUPS = 2
 SHUTDOWN_GRACE = 5      # seconds a running cycle may take to finish once a stop was requested
 ALERT_COOLDOWN = 900    # seconds between watchdog alerts, so a storm of timeouts sends one message
 LOCK_BYTE = 1 << 30  # lock far past the content so the PID stays readable
@@ -107,6 +111,14 @@ def fetch(url, opener=urllib.request.urlopen, sleep=time.sleep):
             sleep(delay)
 
 
+def log_handler(path, max_bytes=LOG_MAX_BYTES, backups=LOG_BACKUPS):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    handler = logging.handlers.RotatingFileHandler(path, maxBytes=max_bytes, backupCount=backups,
+                                                   encoding="utf-8")  # pythonw has no console
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    return handler
+
+
 def _install_signals(stop, received):
     """SIGINT/SIGTERM (and Ctrl+Break on Windows) request a clean stop. Returns a function that undoes it."""
     def handler(signum, frame):
@@ -141,11 +153,10 @@ def run_loop(name, cycle, settings, once=False, *, stop=None, install_signals=Tr
     data, logs = settings.root / "data", settings.root / "logs"
     logs.mkdir(parents=True, exist_ok=True)
     log = logging.getLogger(name)
-    handler = logging.FileHandler(logs / f"{name}.log", encoding="utf-8")  # pythonw has no console
-    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    handler = log_handler(logs / f"{name}.log")
     log.addHandler(handler)
     log.setLevel(logging.INFO)
-    stop, received = stop or threading.Event(), []
+    stop, received = stop or threading.Event(), collections.deque(maxlen=4)
     restore = _install_signals(stop, received) if install_signals else (lambda: None)
     watchdog, timeout, last_alert = Watchdog(), settings.cycle_timeout_seconds, None
     try:

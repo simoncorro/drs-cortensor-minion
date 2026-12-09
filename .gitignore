@@ -29,3 +29,7 @@ Thumbs.db
 # Runtime drafts and payloads
 inbox/
 candidates/
+
+# Competition copies made by new_track.py (they hold real .env files)
+tracks/
+.*.partial/

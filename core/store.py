@@ -7,10 +7,15 @@ good copy is kept as <name>.bak. load_json: a corrupt file is moved aside to <na
 import hashlib
 import json
 import os
+import glob
 import shutil
 import tempfile
 import time
 from pathlib import Path
+
+
+KEEP_CORRUPT = 5        # quarantined copies kept per file
+STALE_TMP_SECONDS = 3600  # a temp file this old belongs to a writer that died
 
 
 def _read(path):
@@ -32,9 +37,29 @@ def _replace(src, dst):
             time.sleep(0.05)
 
 
+def _prune(path):
+    """Keep disk use bounded: only the newest quarantined copies, and no leftovers of dead writers."""
+    for old in sorted(path.parent.glob(glob.escape(path.name) + ".corrupt-*"))[:-KEEP_CORRUPT]:
+        _unlink(old)
+    for tmp in path.parent.glob(glob.escape(path.name) + ".*.tmp"):
+        try:
+            if time.time() - tmp.stat().st_mtime > STALE_TMP_SECONDS:
+                _unlink(tmp)
+        except OSError:
+            pass
+
+
+def _unlink(path):
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
 def atomic_write_json(path, value, indent=2):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    _prune(path)
     data = json.dumps(value, indent=indent, ensure_ascii=False)  # fail before touching any file
     try:
         _read(path)
@@ -67,6 +92,7 @@ def load_json(path, default):
             path.replace(f"{path}.corrupt-{time.time_ns()}")  # keep the evidence, free the name
         except OSError:
             pass
+        _prune(path)
     try:
         return _read(_backup_path(path))
     except (OSError, ValueError):
@@ -89,7 +115,7 @@ class SeenStore:
     something it could not record.
     """
 
-    def __init__(self, path, limit=100_000):
+    def __init__(self, path, limit=20_000):
         self.path, self.limit = Path(path), limit
         data = load_json(self.path, {})
         hashes = data.get("hashes") if isinstance(data, dict) else None

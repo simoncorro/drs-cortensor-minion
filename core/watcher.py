@@ -9,6 +9,8 @@ from config.settings import load_settings
 
 from .source_monitor import fetch, load_json, run_loop, save_json
 
+MAX_SEEN = 20_000  # old markets beyond this are forgotten, oldest first; the current response is never trimmed
+
 
 def market_ids(body):
     """Accepts a list or {"markets": [...]}. An unexpected shape is an error, not an empty list."""
@@ -22,9 +24,13 @@ def market_ids(body):
 def cycle(settings, fetch=fetch):
     path = settings.root / "data" / "seen_markets.json"
     seen = load_json(path, None)  # first run only records the baseline
-    ids = market_ids(fetch(settings.markets_url))
-    save_json(path, sorted(set(ids) | set(seen or [])))
-    return [] if seen is None else [f"NEW MARKET {i}" for i in ids if i not in seen]
+    ids = list(dict.fromkeys(market_ids(fetch(settings.markets_url))))
+    old = seen if isinstance(seen, list) else []
+    known, current = set(old), set(ids)
+    older = [i for i in old if i not in current]  # oldest first
+    room = max(0, MAX_SEEN - len(ids))
+    save_json(path, (older[-room:] if room else []) + ids)
+    return [] if seen is None else [f"NEW MARKET {i}" for i in ids if i not in known]
 
 
 def main(argv=None):
