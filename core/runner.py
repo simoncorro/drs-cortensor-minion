@@ -1,6 +1,7 @@
 """Review, then send.
 
-  python -m core.runner          dry run: inbox/*.json  ->  candidates/*.json (nothing is sent)
+  python -m core.runner          review: inbox/*.json  ->  candidates/*.json (nothing is sent)
+  python -m core.runner --dry-run  simulate everything with fake responses; writes and sends nothing
   python -m core.runner --live   sends what is in candidates/ and moves it to candidates/sent/
 
 A file named STOP in the project folder blocks every send.
@@ -8,18 +9,23 @@ A file named STOP in the project folder blocks every send.
 import argparse
 import datetime as dt
 import json
+import logging
+import sys
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 from config.settings import load_settings
 
 from .guard import History, Rejected, check, fingerprint, payload
 from .priority import Limiter, order
+from .schema import PAYLOAD_SCHEMA, SchemaError
 from .source_monitor import TIMEOUT, AlreadyRunning, PidLock
 
 # The server clearly did not take the submission. Anything else (409, 5xx, timeout) stays blocked.
 REFUSED = (400, 401, 403, 404, 413, 415, 422, 429)
 HALT = (401, 403, 429)
+log = logging.getLogger("runner")
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -54,6 +60,16 @@ def _load(settings, folder):
     return order(queue), skipped
 
 
+def _schema_problem(cand):
+    """Why the payload we would send is invalid, or None. Logged, never raised: the run goes on."""
+    try:
+        PAYLOAD_SCHEMA.validate(payload(cand))
+    except SchemaError as err:
+        log.warning("discarded %s: invalid payload: %s", cand["id"], err)
+        return f"invalid payload: {err}"
+    return None
+
+
 def _parts(settings):
     return (History(settings.root / "data" / "history.db"),
             Limiter(settings.max_per_hour, settings.max_per_market))
@@ -66,6 +82,9 @@ def dry_run(settings, now=None):
     planned, seen = history.sends(), set()
     out = settings.root / "candidates"
     for cand in queue:
+        if problem := _schema_problem(cand):
+            results.append({"candidate": cand["id"], "skipped": problem})
+            continue
         digest, market = fingerprint(cand), " ".join(cand["market"].split()).casefold()
         try:
             if digest in seen or history.is_duplicate(digest):
@@ -96,6 +115,9 @@ def live(settings, send=send, now=None):
                 if (settings.root / "STOP").exists():
                     out["skipped"] = "STOP file present"
                     break
+                if problem := _schema_problem(cand):  # before reserving: no quota, no history entry
+                    out["skipped"] = problem
+                    continue
                 try:
                     row = history.reserve(cand, now or dt.datetime.now(dt.timezone.utc), limiter)
                 except Rejected as err:
@@ -126,15 +148,26 @@ def live(settings, send=send, now=None):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(prog="core.runner", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--live", action="store_true", help="really send (default: dry run)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--live", action="store_true", help="really send")
+    mode.add_argument("--dry-run", action="store_true",
+                      help="simulate the whole flow with fake responses: no network, nothing real is written")
+    parser.add_argument("--fixtures", help="JSON file with simulated responses (only with --dry-run)")
     return parser.parse_args(argv)
 
 
 def main(argv=None):
     args = parse_args(argv)
     settings = load_settings()
+    if args.dry_run:
+        from . import simulate
+        logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+        fixtures = json.loads(Path(args.fixtures).read_text("utf-8")) if args.fixtures else None
+        report = simulate.run(settings, fixtures=fixtures)
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        return 1 if report["summary"]["errors"] else 0
     results = live(settings) if args.live else dry_run(settings)
-    print(json.dumps({"mode": "LIVE" if args.live else "dry-run", "results": results}, indent=2,
+    print(json.dumps({"mode": "LIVE" if args.live else "review", "results": results}, indent=2,
                      ensure_ascii=False))
     return 1 if any("error" in r for r in results) else 0
 
