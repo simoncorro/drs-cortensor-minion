@@ -14,7 +14,8 @@ ROOT = Path(__file__).resolve().parent.parent
 REQUIRED = ("API_KEY", "SUBMIT_URL", "MARKETS_URL", "SOURCE_URLS")
 # name: (type, default, smallest accepted value)
 NUMBERS = {"MIN_IMPACT": (float, "0.20", 0), "MAX_PER_HOUR": (int, "5", 1),
-           "MAX_PER_MARKET": (int, "3", 1), "POLL_SECONDS": (int, "60", 5)}
+           "MAX_PER_MARKET": (int, "3", 1), "POLL_SECONDS": (int, "60", 5),
+           "CYCLE_TIMEOUT_SECONDS": (int, "45", 5), "TELEGRAM_HEARTBEAT_MINUTES": (int, "120", 0)}
 
 
 class ConfigError(SystemExit):
@@ -32,6 +33,8 @@ class Settings:
     max_per_hour: int
     max_per_market: int
     poll_seconds: int
+    cycle_timeout_seconds: int = 45
+    telegram_heartbeat_minutes: int = 120
     telegram_bot_token: str = field(default="", repr=False)
     telegram_chat_id: str = ""
 

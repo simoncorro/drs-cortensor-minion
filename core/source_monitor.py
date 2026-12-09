@@ -10,6 +10,8 @@ import json
 import logging
 import os
 import re
+import signal
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -18,6 +20,9 @@ from pathlib import Path
 from config.settings import load_settings
 
 from . import store
+from .notify import alert, send_telegram
+from .stats import Stats
+from .watchdog import CycleTimeout, ShutdownRequested, Watchdog
 
 if os.name == "nt":
     import msvcrt
@@ -27,6 +32,8 @@ else:
 TIMEOUT = 8
 BACKOFF = (1, 2, 4, 8)
 MAX_BYTES = 5 * 1024 * 1024
+SHUTDOWN_GRACE = 5      # seconds a running cycle may take to finish once a stop was requested
+ALERT_COOLDOWN = 900    # seconds between watchdog alerts, so a storm of timeouts sends one message
 LOCK_BYTE = 1 << 30  # lock far past the content so the PID stays readable
 
 
@@ -100,8 +107,37 @@ def fetch(url, opener=urllib.request.urlopen, sleep=time.sleep):
             sleep(delay)
 
 
-def run_loop(name, cycle, settings, once=False):
-    """Single instance; a failed cycle is logged and the loop goes on. Writes a heartbeat after each cycle."""
+def _install_signals(stop, received):
+    """SIGINT/SIGTERM (and Ctrl+Break on Windows) request a clean stop. Returns a function that undoes it."""
+    def handler(signum, frame):
+        received.append(signal.Signals(signum).name)
+        stop.set()
+
+    previous = {}
+    for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+        if (signum := getattr(signal, name, None)) is None:
+            continue
+        try:
+            previous[signum] = signal.signal(signum, handler)
+        except ValueError:  # not the main thread: the caller must stop us with the event instead
+            pass
+
+    def restore():
+        for signum, old in previous.items():
+            if old is not None:
+                signal.signal(signum, old)
+    return restore
+
+
+def run_loop(name, cycle, settings, once=False, *, stop=None, install_signals=True,
+             notify=send_telegram, clock=time.monotonic):
+    """Single instance, survives anything a cycle does.
+
+    - Every cycle runs under a watchdog (settings.cycle_timeout_seconds): a hung one is abandoned,
+      logged, alerted by Telegram (at most once per ALERT_COOLDOWN) and the next cycle starts.
+    - A failed cycle is logged and the loop goes on. A heartbeat file is written after each cycle.
+    - SIGINT/SIGTERM finish the loop cleanly: lock released, log closed, data/<name>.last_exit.json saved.
+    """
     data, logs = settings.root / "data", settings.root / "logs"
     logs.mkdir(parents=True, exist_ok=True)
     log = logging.getLogger(name)
@@ -109,24 +145,45 @@ def run_loop(name, cycle, settings, once=False):
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
     log.addHandler(handler)
     log.setLevel(logging.INFO)
+    stop, received = stop or threading.Event(), []
+    restore = _install_signals(stop, received) if install_signals else (lambda: None)
+    watchdog, timeout, last_alert = Watchdog(), settings.cycle_timeout_seconds, None
     try:
         with PidLock(data / f"{name}.pid"):
-            while True:
-                error = None
+            stats = Stats(data / "stats" / f"{name}.json")
+            while not stop.is_set():
+                error, alerted = None, False
                 try:
-                    for message in cycle():
+                    for message in watchdog.run(lambda: list(cycle()), timeout, stop, SHUTDOWN_GRACE):
                         log.warning(message)
+                    stats.inc("cycles_ok")
+                except ShutdownRequested:
+                    break
+                except CycleTimeout as err:
+                    error = f"CycleTimeout: {name}: {err}"
+                    log.error(error)
+                    stats.inc("cycles_timeout")
+                    if last_alert is None or clock() - last_alert >= ALERT_COOLDOWN:
+                        last_alert = clock()
+                        alerted = alert(settings, f"[{settings.root.name}] {name}: cycle hung "
+                                                  f"(>{timeout:g}s), aborted, continuing", notify, log)
                 except Exception as err:
                     error = f"{type(err).__name__}: {err}"
                     log.error(error)
-                save_json(data / f"{name}.heartbeat.json", {"ts": time.time(), "error": error})
+                    stats.inc("cycles_failed")
+                save_json(data / f"{name}.heartbeat.json", {"ts": time.time(), "error": error, "alerted": alerted})
                 if once:
                     return 1 if error else 0
-                time.sleep(settings.poll_seconds)
+                stop.wait(settings.poll_seconds)
+            reason = received[-1] if received else "stop requested"
+            log.info("shutting down: %s", reason)
+            save_json(data / f"{name}.last_exit.json", {"ts": time.time(), "reason": reason})
+            return 0
     except AlreadyRunning as err:
         log.warning(str(err))
         return 2
     finally:
+        restore()
         log.removeHandler(handler)
         handler.close()
 

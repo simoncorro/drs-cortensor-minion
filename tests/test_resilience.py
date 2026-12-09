@@ -141,5 +141,34 @@ class CircuitBreaker(unittest.TestCase):
         self.assertEqual(events, [("p0", "p1")])
 
 
+
+
+class Recorder:
+    def __init__(self):
+        self.counts = {}
+
+    def inc(self, key, n=1):
+        self.counts[key] = self.counts.get(key, 0) + n
+
+
+class BreakerStats(unittest.TestCase):
+    def test_errors_absorbed_by_retries_are_counted_as_recovered(self):
+        rec = Recorder()
+        chain(provider(Boom(), Boom(), "ok"), provider("b"), stats=rec).call()
+        self.assertEqual(rec.counts, {"breaker_recovered": 2})
+
+    def test_a_failover_counts_its_failures_and_the_switch(self):
+        rec = Recorder()
+        chain(provider(Boom()), provider("b"), stats=rec).call()
+        self.assertEqual(rec.counts, {"breaker_recovered": 3, "breaker_failovers": 1})
+
+    def test_a_clean_call_and_a_total_failure_count_nothing(self):
+        rec = Recorder()
+        chain(provider("ok"), stats=rec).call()
+        with self.assertRaises(AllProvidersFailed):
+            chain(provider(Boom()), provider(Boom()), stats=rec).call()
+        self.assertEqual(rec.counts, {})
+
+
 if __name__ == "__main__":
     unittest.main()

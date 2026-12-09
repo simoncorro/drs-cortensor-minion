@@ -34,13 +34,13 @@ class _Breaker:
 class ProviderChain:
     def __init__(self, providers, failure_threshold=3, cooldown=60.0, base=1.0, cap=30.0,
                  retry_on=(Exception,), sleep=time.sleep, clock=time.monotonic, rng=random,
-                 on_switch=None):
+                 on_switch=None, stats=None):
         if not providers:
             raise ValueError("at least one provider is required")
         self.providers = list(providers)
         self.threshold, self.cooldown, self.base, self.cap = failure_threshold, cooldown, base, cap
         self.retry_on, self.sleep, self.clock, self.rng = retry_on, sleep, clock, rng
-        self.on_switch = on_switch
+        self.on_switch, self.stats = on_switch, stats  # stats: anything with inc(key, n=1)
         self._breakers = {name: _Breaker() for name, _ in self.providers}
         self.active = self.providers[0][0]
 
@@ -60,8 +60,14 @@ class ProviderChain:
             plan = [(name, fn, 1) for name, fn in self.providers]
         return plan
 
+    def _count(self, failures, index):
+        if self.stats and failures:
+            self.stats.inc("breaker_recovered", failures)  # errors the retries/failover absorbed
+            if index > 0:
+                self.stats.inc("breaker_failovers")
+
     def call(self, *args, **kwargs):
-        errors, plan = {}, self._plan()
+        errors, plan, failures = {}, self._plan(), 0
         for index, (name, fn, attempts) in enumerate(plan):
             breaker = self._breakers[name]
             for attempt in range(attempts):
@@ -69,6 +75,7 @@ class ProviderChain:
                     result = fn(*args, **kwargs)
                 except self.retry_on as err:
                     errors[name] = err
+                    failures += 1
                     breaker.failures += 1
                     if self._is_open(breaker):
                         breaker.opened_at = self.clock()
@@ -79,6 +86,7 @@ class ProviderChain:
                 else:
                     breaker.failures, breaker.opened_at = 0, None
                     self.active = name
+                    self._count(failures, index)
                     return result
             log.warning("provider %s failed: %s", name, errors[name])
             if self.on_switch and index + 1 < len(plan):

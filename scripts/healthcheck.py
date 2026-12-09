@@ -9,15 +9,16 @@ import json
 import re
 import sys
 import time
-import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from config.settings import load_settings  # noqa: E402
-from core.source_monitor import TIMEOUT, is_running, load_json, run_loop, save_json  # noqa: E402
+from core import monitoring  # noqa: E402
+from core.notify import send_telegram  # noqa: E402,F401  (re-exported: tests and callers use it here)
+from core.source_monitor import is_running, load_json, run_loop, save_json  # noqa: E402
 
-DAEMONS = ("watcher", "source_monitor")
+DAEMONS = monitoring.DAEMONS
 
 
 def status(settings, name):
@@ -39,7 +40,8 @@ def status(settings, name):
         elif time.time() - started > limit:  # the old heartbeat is from a previous run
             problem = "stalled"
     return {"name": name, "healthy": age is not None and not problem, "running": running,
-            "last_cycle_age_s": None if age is None else round(age), "error": problem}
+            "last_cycle_age_s": None if age is None else round(age), "error": problem,
+            "alerted": bool(beat and beat.get("alerted") and problem == beat.get("error"))}
 
 
 def report(settings):
@@ -47,15 +49,7 @@ def report(settings):
     return {"healthy": all(c["healthy"] for c in checks), "checks": checks}
 
 
-def send_telegram(settings, text):
-    body = json.dumps({"chat_id": settings.telegram_chat_id, "text": text}).encode()
-    request = urllib.request.Request(f"https://api.telegram.org/bot{settings.telegram_bot_token}/sendMessage",
-                                     data=body, headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(request, timeout=TIMEOUT):
-        pass
-
-
-def cycle(settings, notify=send_telegram):
+def cycle(settings, notify=send_telegram, now=None):
     data = settings.root / "data"
     health = report(settings)
     save_json(data / "health.json", health)
@@ -70,6 +64,9 @@ def cycle(settings, notify=send_telegram):
         if notified.get(name) == error:
             continue
         messages.append(f"UNHEALTHY {name}: {error}")
+        if check.get("alerted"):  # the daemon's own watchdog already sent this one
+            notified[name] = error
+            continue
         if settings.telegram_bot_token and settings.telegram_chat_id:
             safe = re.sub(r"\?[^\s:]+", "?...", error)  # query strings may carry keys
             try:
@@ -80,7 +77,7 @@ def cycle(settings, notify=send_telegram):
                 continue
         notified[name] = error
     save_json(data / "notified.json", notified)
-    return messages
+    return messages + monitoring.maybe_heartbeat(settings, notify, now)
 
 
 def main(argv=None):
