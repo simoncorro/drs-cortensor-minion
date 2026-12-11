@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-COPY = ("core", "config", "scripts", "tests", ".gitignore", ".env.example")
+COPY = ("core", "config", "src", "scripts", "tests", ".gitignore", ".env.example")
 STATE = ("data", "logs", "inbox", "candidates")
 IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", "*.bak", "*.db", "*.corrupt-*", "*.tmp",
                                 "test_new_track.py")  # that test imports new_track.py, which stays here
@@ -41,6 +41,11 @@ Se puede correr junto a otros tracks sin compartir estado.
    (y `REFUSED` / `HALT` si la API usa otros codigos).
 
 Solo si la API lo exige: `core/watcher.py` (`market_ids()` si el JSON de mercados es distinto).
+
+## Agente autonomo (`src/`, SDK openminion / Cortensor)
+- `python -m src.agent "objetivo" --dry-run` simula el SDK completo sin gastar cuota (`--chaos` inyecta fallos)
+- `python -m src.agent "objetivo"` corre de verdad; repetir el mismo comando reanuda desde el checkpoint
+- Los fallos del SDK se acumulan en `SDK_FEEDBACK.md` (reporte tecnico para los jueces)
 
 ## Antes de competir
 - `python -m unittest` en verde y un `--dry-run` limpio.
