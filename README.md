@@ -41,6 +41,18 @@ El SDK lee solo el entorno del proceso; en modo real `src.agent` carga las `CORT
 El **modelo** (`gpt-oss-20b` por defecto) y los **timeouts** del proveedor no son variables de entorno:
 estan en `data/minion/openminion.json`, generado por el adaptador.
 
+## Resiliencia (base `v2-core`)
+Sobre la base de `v2-core` (`core/`: circuit breaker, backoff exponencial con jitter, watchdog, escrituras atomicas) el
+agente nunca muere por un nodo caido: `ProviderChain` reintenta, el orquestador pausa la corrida con checkpoint y
+reintenta cada 30 s, y `SIGINT`/`SIGTERM`/Ctrl+Break guardan el checkpoint y salen con codigo 130 sin dejar locks.
+Endurecimiento frente al SDK (`tests/test_sdk_edge_cases.py`):
+- Lock entre procesos alrededor del arranque del SDK (`bootstrap_lock`): evita `database is locked` al solapar reinicios.
+- `sqlite3.Error` es reintentable; prompts vacios/no-str se rechazan sin llamar al SDK; NUL y surrogates sueltos se limpian;
+  prompts > 200 000 caracteres se recortan.
+- Hallazgos nuevos del SDK (#8, #9, #11, #12, #13) con reproduccion y traceback en `SDK_FEEDBACK.md`; el mas grave:
+  `PRAGMA journal_mode=WAL` antes de `busy_timeout` rompe el arranque de dos procesos sobre el mismo estado.
+- Si el nodo en `127.0.0.1:8080` rechaza conexiones es externo (no levantado): el agente queda en pausa y reanuda solo.
+
 ## Telegram
 `TELEGRAM_BOT_TOKEN` y `TELEGRAM_CHAT_ID` en `.env` (los dos o ninguno). En `--dry-run` los mensajes solo se imprimen.
 

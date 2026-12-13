@@ -106,6 +106,27 @@ def build(args, sent):
     return orch, adapter, (tmp.cleanup if tmp else (lambda: None)), telemetry
 
 
+def install_shutdown_signals():
+    """SIGTERM / Ctrl+Break must unwind like Ctrl+C so `finally` closes the SDK and the checkpoint is saved.
+    On Windows an unhandled SIGBREAK kills the process with no cleanup. Returns an undo."""
+    import signal
+    import threading
+
+    def handler(signum, frame):
+        raise KeyboardInterrupt(signal.Signals(signum).name)
+
+    previous = {}
+    if threading.current_thread() is threading.main_thread():
+        for name in ("SIGTERM", "SIGBREAK"):
+            if (signum := getattr(signal, name, None)) is not None:
+                previous[signum] = signal.signal(signum, handler)
+
+    def undo():
+        for signum, old in previous.items():
+            signal.signal(signum, old)
+    return undo
+
+
 def main(argv=None):
     args = parse_args(argv)
     logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
@@ -113,9 +134,14 @@ def main(argv=None):
         load_sdk_env()
     sent = []
     orch, adapter, cleanup, telemetry = build(args, sent)
+    undo_signals = install_shutdown_signals()
     try:
         state = orch.run(args.goal, run_id=args.run_id)
+    except KeyboardInterrupt as err:  # SIGINT / SIGTERM / SIGBREAK: checkpoint already saved as "paused"
+        logging.getLogger("agent").warning("interrupted (%s); checkpoint saved, rerun to resume", err)
+        return 130
     finally:
+        undo_signals()
         adapter.close()
     report = {"mode": "dry-run" if args.dry_run else "live", "run_id": state["run_id"],
               "status": state["status"], "subtasks": len(state["plan"]), "completed": len(state["results"]),

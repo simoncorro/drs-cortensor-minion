@@ -17,7 +17,9 @@ import json
 import logging
 import os
 import random
+import contextlib
 import re
+import sqlite3
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -33,7 +35,10 @@ log = logging.getLogger("cortensor_adapter")
 AGENT_ID = "minion"
 # ProviderError and TurnTimeoutError are RuntimeErrors; the watchdog raises TimeoutError. ValueError
 # (AgentOutputValidationError) is deliberately NOT retried here: the orchestrator repairs it with feedback.
-RETRYABLE = (RuntimeError, OSError, TimeoutError)
+# sqlite3.Error: the SDK lets a raw sqlite3.OperationalError("database is locked") escape (SDK_FEEDBACK #8).
+RETRYABLE = (RuntimeError, OSError, TimeoutError, sqlite3.Error)
+MAX_PROMPT_CHARS = 200_000
+LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 ISOLATED_ENV = ("OPENMINION_HOME", "OPENMINION_DATA_ROOT", "OPENMINION_CONFIG_PATH")
 DEFAULT_INSTRUCTIONS = ("You are a careful assistant inside an autonomous agent. Answer with exactly what "
@@ -116,6 +121,57 @@ class _EnvPatch:
                 os.environ[key] = old
 
 
+@contextlib.contextmanager
+def bootstrap_lock(path, timeout=120.0, poll=0.2):
+    """Cross-process lock (released by the OS even if the holder is killed) around the SDK bootstrap.
+    The SDK sets PRAGMA journal_mode=WAL before busy_timeout, so two processes booting on one state dir
+    collide with 'database is locked' (SDK_FEEDBACK #12). Serialising the bootstrap avoids it."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(path, "a+b")
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"could not get the SDK bootstrap lock {path} in {timeout:g}s")
+                time.sleep(poll)
+        yield
+    finally:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+        handle.close()
+
+
+def sanitize_prompt(prompt, max_chars=MAX_PROMPT_CHARS):
+    """Make a prompt safe for the SDK. Empty text is rejected here (ValueError, never retried: the SDK would
+    reject it with TurnRequestError after burning every retry); NUL bytes are dropped; lone surrogates, which
+    make the SDK raise a raw UnicodeEncodeError (SDK_FEEDBACK #9), become U+FFFD; oversize input is cut."""
+    if not isinstance(prompt, str):
+        raise ValueError(f"prompt must be a str, got {type(prompt).__name__}")
+    clean = LONE_SURROGATE.sub("\ufffd", prompt.replace("\x00", ""))
+    if not clean.strip():
+        raise ValueError("prompt must not be empty")
+    if len(clean) > max_chars:
+        log.warning("prompt truncated from %d to %d chars", len(clean), max_chars)
+        clean = clean[:max_chars]
+    return clean
+
+
 def _default_agent_factory(config_path, instructions):
     from openminion import Agent  # imported late: dry-run and unit tests never need the SDK
     return Agent(instructions=instructions, config_path=str(config_path), agent_id=AGENT_ID)
@@ -157,7 +213,8 @@ class CortensorAdapter:
         first call's deadline. There is no public warm-up, so use the SDK's own bootstrap hook when it exists."""
         boot = getattr(agent, "_ensure_runtime", None)
         if not self._warm and callable(boot):
-            self.telemetry.observe("Agent._ensure_runtime", boot, params={"config_path": str(self.config_path)})
+            with bootstrap_lock(self.state_dir / "bootstrap.lock"):
+                self.telemetry.observe("Agent._ensure_runtime", boot, params={"config_path": str(self.config_path)})
         self._warm = True
 
     def _attempt(self, prompt, label, timeout, session_id):
@@ -178,6 +235,7 @@ class CortensorAdapter:
     def run(self, prompt, label="step", timeout=None, session_id=None):
         """One resilient SDK call. Raises AllProvidersFailed when retries and the breaker are exhausted;
         ValueError subclasses (output validation) propagate at once so the caller can repair them."""
+        prompt = sanitize_prompt(prompt)
         timeout = self.timeout if timeout is None else timeout
         started = time.perf_counter()
         before = self.calls
@@ -208,4 +266,4 @@ class CortensorAdapter:
         self.close()
 
 
-__all__ = ["AllProvidersFailed", "CheckpointStore", "CortensorAdapter", "StepResult", "write_sdk_config"]
+__all__ = ["AllProvidersFailed", "CheckpointStore", "CortensorAdapter", "StepResult", "bootstrap_lock", "sanitize_prompt", "write_sdk_config"]
