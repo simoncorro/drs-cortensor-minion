@@ -14,7 +14,7 @@ Feedback from building an unattended agent on openminion 0.1.26. Numbers refer t
 5. **Document what one `Agent.run` costs**: we saw 20 HTTP requests for 5 calls against a stub.
 6. **Document the router path and timeouts**: the public router reference lists `/api/v1/completions`, the SDK
    calls `/api/v2/`, and it asks for 360 s per request even when the caller allows much less.
-7. **Publish how builders get router or Portal access.** We could not find instructions, so this project was
+7. **Publish access steps for router or Portal.** The hackathon page only points to Discord, so this project was
    verified without live inference.
 
 ## What we would repeat
