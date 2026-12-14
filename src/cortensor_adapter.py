@@ -23,6 +23,7 @@ import sqlite3
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from core.resilience import AllProvidersFailed, ProviderChain
 from core.store import atomic_write_json, load_json
@@ -41,6 +42,7 @@ MAX_PROMPT_CHARS = 200_000
 LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 ISOLATED_ENV = ("OPENMINION_HOME", "OPENMINION_DATA_ROOT", "OPENMINION_CONFIG_PATH")
+PORTAL_HOST, PORTAL_MODEL = "api.cortensor.app", "oss-20b"
 DEFAULT_INSTRUCTIONS = ("You are a careful assistant inside an autonomous agent. Answer with exactly what "
                         "the prompt asks for, as one JSON object, with no prose around it.")
 
@@ -84,6 +86,17 @@ class CheckpointStore:
         return found
 
 
+def resolve_model(environ=None):
+    """Model for the SDK config: CORTENSOR_MODEL, else the Portal model id when CORTENSOR_API_URL points at
+    the Portal, else None (the SDK default, gpt-oss-20b, used by routers)."""
+    environ = os.environ if environ is None else environ
+    model = environ.get("CORTENSOR_MODEL", "").strip()
+    if model:
+        return model
+    url = environ.get("CORTENSOR_API_URL", "").strip()
+    return PORTAL_MODEL if urlsplit(url).hostname == PORTAL_HOST else None
+
+
 def write_sdk_config(state_dir, base_url=None, model=None, timeout_seconds=300, session_id=1):
     """Create <state_dir>/openminion.json (only when its content changed) and the SDK home. Returns paths."""
     state_dir = Path(state_dir).resolve()
@@ -125,7 +138,7 @@ class _EnvPatch:
 def bootstrap_lock(path, timeout=120.0, poll=0.2):
     """Cross-process lock (released by the OS even if the holder is killed) around the SDK bootstrap.
     The SDK sets PRAGMA journal_mode=WAL before busy_timeout, so two processes booting on one state dir
-    collide with 'database is locked' (SDK_FEEDBACK #12). Serialising the bootstrap avoids it."""
+    collide with 'database is locked' (SDK_FEEDBACK #11). Serialising the bootstrap avoids it."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     handle = open(path, "a+b")
@@ -194,7 +207,8 @@ class CortensorAdapter:
         self.checkpoints = CheckpointStore(self.state_dir / "checkpoints")
         self.config_path = None
         if isolate:
-            paths = write_sdk_config(self.state_dir, base_url, model, timeout + watchdog_buffer, session_id)
+            paths = write_sdk_config(self.state_dir, base_url, model or resolve_model(),
+                                     timeout + watchdog_buffer, session_id)
             self.config_path = paths["config"]
             self._env = _EnvPatch({"OPENMINION_HOME": paths["home"], "OPENMINION_DATA_ROOT": paths["data"],
                                    "OPENMINION_CONFIG_PATH": paths["config"]})

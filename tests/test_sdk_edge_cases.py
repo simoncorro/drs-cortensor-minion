@@ -271,7 +271,7 @@ class ExtremeInputs(unittest.TestCase):
 
     @unittest.skipUnless(HAVE_SDK and not node_alive(), "needs the SDK; the dead-port URL makes it node-independent")
     def test_sdk_empty_message_error_is_a_retryable_runtimeerror(self):
-        """SDK_FEEDBACK #11: an empty prompt is a deterministic client error but arrives as a RuntimeError
+        """SDK_FEEDBACK #10: an empty prompt is a deterministic client error but arrives as a RuntimeError
         subclass (TurnRequestError), indistinguishable by type from transient faults."""
         adapter = real_adapter(self.tmp)
         try:

@@ -191,5 +191,23 @@ class InspectResult(unittest.TestCase):
         self.assertTrue(inspect_agent_result(SimpleNamespace(text="x", raw={}, run_state="FAILED")))
 
 
+class PathRedaction(unittest.TestCase):
+    def test_home_and_project_folders_never_reach_the_report(self):
+        home, project = str(Path.home()), str(Path(__file__).resolve().parent.parent)
+        secret = f"cannot open {home}\\AppData\\x.db and {project.replace(chr(92), '/')}/data/y.db"
+        with tempfile.TemporaryDirectory() as tmp:
+            telemetry = SDKTelemetry(Path(tmp) / "fb.md", version="9")
+            try:
+                raise RuntimeError(secret)
+            except RuntimeError as err:
+                telemetry.record("Agent.run", {"path": f"{home}/z"}, 1, "runtime_error", err, detail=secret)
+            body = (Path(tmp) / "fb.md").read_text("utf-8")
+        for folder in (home, project):
+            for form in (folder, folder.replace(chr(92), "/"), folder.replace(chr(92), chr(92) * 2)):
+                self.assertNotIn(form.lower(), body.lower())
+        self.assertIn("<home>", body)
+        self.assertIn("<project>", body)
+
+
 if __name__ == "__main__":
     unittest.main()

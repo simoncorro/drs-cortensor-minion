@@ -275,5 +275,35 @@ class Checkpoints(AdapterCase):
         self.assertEqual(s.open_runs(), ["a", "d"])
 
 
+class ModelSelection(unittest.TestCase):
+    PORTAL = "https://api.cortensor.app/v1"
+
+    def configured_model(self, env, **kwargs):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, env, clear=True):
+            adapter = CortensorAdapter(tmp, **kwargs)
+            try:
+                config = json.loads(adapter.config_path.read_text("utf-8"))
+            finally:
+                adapter.close()
+        return config["providers"]["cortensor"].get("model")
+
+    def test_env_variable_selects_the_model(self):
+        self.assertEqual(self.configured_model({"CORTENSOR_MODEL": " my-model "}), "my-model")
+
+    def test_env_variable_wins_over_the_portal_fallback(self):
+        env = {"CORTENSOR_MODEL": "gemma4", "CORTENSOR_API_URL": self.PORTAL}
+        self.assertEqual(self.configured_model(env), "gemma4")
+
+    def test_portal_url_falls_back_to_the_portal_model_id(self):
+        self.assertEqual(self.configured_model({"CORTENSOR_API_URL": self.PORTAL}), "oss-20b")
+
+    def test_router_url_keeps_the_sdk_default_model(self):
+        for env in ({}, {"CORTENSOR_API_URL": "http://127.0.0.1:5010/api/v1/completions"}):
+            self.assertIsNone(self.configured_model(env))
+
+    def test_explicit_argument_wins_over_the_environment(self):
+        self.assertEqual(self.configured_model({"CORTENSOR_MODEL": "env"}, model="arg"), "arg")
+
+
 if __name__ == "__main__":
     unittest.main()

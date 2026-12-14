@@ -104,23 +104,44 @@ class Notifier(unittest.TestCase):
         self.assertEqual(sent, ["hello"])
         alert.assert_not_called()
 
-    def test_live_without_valid_settings_disables_telegram_quietly(self):
-        with mock.patch("config.settings.load_settings", side_effect=SystemExit("Configuration error\n  - x")):
-            self.assertIsNone(agent.build_notifier(False, [])("hello"))
+    def test_live_telegram_needs_only_its_own_two_variables(self):
+        """No API_KEY / SUBMIT_URL / MARKETS_URL / SOURCE_URLS: those belong to the core/ daemons."""
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".env").write_text("TELEGRAM_BOT_TOKEN=t\nTELEGRAM_CHAT_ID=c\n", "utf-8")
+            with mock.patch("src.agent.telegram.alert") as alert:
+                agent.build_notifier(False, [], root=tmp, environ={})("hello")
+        settings, text = alert.call_args.args
+        self.assertEqual((settings.telegram_bot_token, settings.telegram_chat_id, text), ("t", "c", "hello"))
 
-    def test_live_with_telegram_configured_sends_through_core_notify(self):
-        settings = mock.Mock(telegram_bot_token="t", telegram_chat_id="c")
-        with mock.patch("config.settings.load_settings", return_value=settings), \
-                mock.patch("src.agent.telegram.alert") as alert:
-            agent.build_notifier(False, [])("hello")
-        alert.assert_called_once_with(settings, "hello")
+    def test_live_real_environment_wins_over_env_file_for_telegram(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".env").write_text("TELEGRAM_BOT_TOKEN=file\nTELEGRAM_CHAT_ID=c\n", "utf-8")
+            with mock.patch("src.agent.telegram.alert") as alert:
+                agent.build_notifier(False, [], root=tmp, environ={"TELEGRAM_BOT_TOKEN": "real"})("hello")
+        self.assertEqual(alert.call_args.args[0].telegram_bot_token, "real")
 
-    def test_live_without_telegram_credentials_is_silent(self):
-        settings = mock.Mock(telegram_bot_token="", telegram_chat_id="")
-        with mock.patch("config.settings.load_settings", return_value=settings), \
-                mock.patch("src.agent.telegram.alert") as alert:
-            agent.build_notifier(False, [])("hello")
+    def test_live_without_both_telegram_credentials_is_silent(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("src.agent.telegram.alert") as alert:
+            for environ in ({}, {"TELEGRAM_BOT_TOKEN": "t"}, {"TELEGRAM_CHAT_ID": "c"}):
+                agent.build_notifier(False, [], root=tmp, environ=environ)("hello")
         alert.assert_not_called()
+
+
+class RecoveryWait(unittest.TestCase):
+    def test_live_recovery_wait_sleeps_in_short_slices_so_ctrl_break_is_not_delayed(self):
+        """On Windows SIGBREAK does not wake time.sleep: one 30 s sleep delayed the shutdown by 30 s."""
+        with tempfile.TemporaryDirectory() as tmp:
+            args = agent.parse_args([GOAL, "--state-dir", tmp, "--feedback", str(Path(tmp) / "fb.md")])
+            with mock.patch.dict(os.environ, {}), mock.patch("src.agent.build_notifier", return_value=None):
+                orch, adapter, _, _ = agent.build(args, [])
+                try:
+                    with mock.patch("time.sleep") as sleep:
+                        orch.sleep(orch.recovery_wait)
+                finally:
+                    adapter.close()
+        slices = [call.args[0] for call in sleep.call_args_list]
+        self.assertLessEqual(max(slices), 0.5)
+        self.assertAlmostEqual(sum(slices), 30.0)
 
 
 class FakeSDK(unittest.TestCase):

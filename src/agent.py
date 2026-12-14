@@ -29,7 +29,6 @@ from .sdk_telemetry import SDKTelemetry
 
 ROOT = Path(__file__).resolve().parent.parent
 STATUS_EXIT = {"done": 0, "failed": 1, "paused": 2}
-log = logging.getLogger("agent")
 
 
 def load_sdk_env(root=ROOT, environ=None):
@@ -66,22 +65,42 @@ def parse_args(argv=None):
     return args
 
 
-def build_notifier(dry_run, sent):
-    """Callable(text). Dry-run: record + print. Live: Telegram if configured (needs a valid .env)."""
+def telegram_settings(root=ROOT, environ=None):
+    """Only the two Telegram variables. config.settings.load_settings is not used on purpose: it also demands
+    the variables of the core/ daemons (API_KEY, SUBMIT_URL, MARKETS_URL, SOURCE_URLS)."""
+    environ = os.environ if environ is None else environ
+    try:
+        from dotenv import dotenv_values
+        values = dotenv_values(Path(root) / ".env", encoding="utf-8-sig")
+    except ImportError:
+        values = {}
+
+    def get(name):
+        return environ.get(name, "").strip() or (values.get(name) or "").strip()
+
+    return SimpleNamespace(telegram_bot_token=get("TELEGRAM_BOT_TOKEN"), telegram_chat_id=get("TELEGRAM_CHAT_ID"))
+
+
+def build_notifier(dry_run, sent, root=ROOT, environ=None):
+    """Callable(text). Dry-run: record + print. Live: Telegram if both of its variables are set."""
     if dry_run:
         def notify(text):
             sent.append(text)
             print(f"[telegram dry-run] {text}", file=sys.stderr)
         return notify
-    try:
-        from config.settings import load_settings
-        settings = load_settings()
-    except SystemExit as err:  # this agent does not need the other track's required variables
-        log.warning("Telegram disabled: %s", str(err).splitlines()[0] if str(err) else "no settings")
-        return lambda text: None
+    settings = telegram_settings(root, environ)
     if not telegram.configured(settings):
         return lambda text: None
     return lambda text: telegram.alert(settings, text)
+
+
+def interruptible_sleep(seconds, slice_seconds=0.2):
+    """time.sleep in short slices: on Windows SIGBREAK does not wake a sleep, so the handler that saves and
+    exits would only run after the whole recovery wait."""
+    while seconds > 0:
+        step = min(seconds, slice_seconds)
+        time.sleep(step)
+        seconds -= step
 
 
 def build(args, sent):
@@ -102,7 +121,7 @@ def build(args, sent):
         recovery_wait = 30.0
     orch = Orchestrator(adapter, telemetry, notify=build_notifier(args.dry_run, sent),
                         max_subtasks=args.max_subtasks, recovery_wait=recovery_wait,
-                        sleep=(lambda s: None) if args.dry_run else time.sleep)
+                        sleep=(lambda s: None) if args.dry_run else interruptible_sleep)
     return orch, adapter, (tmp.cleanup if tmp else (lambda: None)), telemetry
 
 

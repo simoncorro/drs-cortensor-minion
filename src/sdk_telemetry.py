@@ -41,6 +41,24 @@ parameters, latency, failure category and traceback.
 """
 
 
+def _folder_pattern(folder):
+    """Match `folder` however it was written: either slash, repr-doubled backslashes, any case."""
+    parts = [re.escape(p) for p in re.split(r"[\\/]+", str(folder)) if p]
+    lead = r"[\\/]+" if str(folder).startswith(("/", "\\")) else ""
+    return re.compile(lead + r"[\\/]+".join(parts), re.I)
+
+
+# Reports are published: local folders (and the user name in them) are replaced before anything is written.
+LOCAL_FOLDERS = ((_folder_pattern(Path(__file__).resolve().parent.parent), "<project>"),
+                 (_folder_pattern(Path.home()), "<home>"))
+
+
+def redact_paths(text):
+    for pattern, placeholder in LOCAL_FOLDERS:
+        text = pattern.sub(placeholder, text)
+    return text
+
+
 class MalformedResponse(RuntimeError):
     """The SDK returned normally but the answer is unusable (empty, wrong shape, failed run_state)."""
 
@@ -76,7 +94,7 @@ def sanitize(value, _key=""):
         return [sanitize(v) for v in list(value)[:20]]
     if isinstance(value, (int, float, bool)) or value is None:
         return value
-    text = SECRET_TEXT.sub("***", str(value))
+    text = redact_paths(SECRET_TEXT.sub("***", str(value)))
     return text if len(text) <= MAX_TEXT else f"{text[:MAX_TEXT]}... [{len(text)} chars]"
 
 
@@ -123,7 +141,7 @@ class SDKTelemetry:
             category = "runtime_error"
         tb = ""
         if exc is not None:
-            tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))[-MAX_TRACEBACK:]
+            tb = redact_paths("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))[-MAX_TRACEBACK:]
         entry = {"timestamp": self.clock().strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z", "method": method,
                  "params": sanitize(params or {}), "latency_ms": round(float(latency_ms), 1),
                  "category": category, "sdk_version": self.version,

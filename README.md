@@ -1,62 +1,93 @@
-# Agente autonomo de tareas verificables (Cortensor Hackathon #5)
+# Verifiable autonomous agent on the OpenMinion SDK (Cortensor Hackathon #5)
 
-Recibe un objetivo, lo divide en subtareas, las ejecuta con el SDK `openminion` (proveedor Cortensor),
-valida esquema y consistencia de cada salida antes de avanzar y se recupera solo ante cortes o fallos de nodo.
-Los fallos del SDK quedan en `SDK_FEEDBACK.md`.
+Give it a goal. It splits the goal into subtasks, runs each one through the `openminion` SDK (Cortensor
+provider), accepts an answer only if it passes schema and consistency checks, and survives node failures by
+pausing and resuming from an atomic checkpoint. SDK faults are written to [SDK_FEEDBACK.md](SDK_FEEDBACK.md).
 
-## Requisitos
+**Status:** verified offline (simulated SDK replies and fault injection). It has **not** been run against a live
+Cortensor router or the Portal yet.
+
+## Install from scratch
+
+Python 3.11+ (tested with 3.12 on Windows 11).
+
+```powershell
+git clone https://github.com/simoncorro/drs-cortensor-minion.git
+cd drs-cortensor-minion
+python -m venv .venv
+.venv\Scripts\Activate.ps1          # Linux/macOS (untested): source .venv/bin/activate
+python -m pip install -r requirements.txt
 ```
-.venv\Scripts\python.exe -m pip install python-dotenv    # el SDK openminion ya esta en .venv
-copy .env.example .env                                   # solo si usas Telegram o variables CORTENSOR_*
+
+## Try it (no network, no quota, no .env)
+
+```powershell
+python -m src.agent "Audit Cortensor node latency and stability" --dry-run
+python -m src.agent "Audit Cortensor node latency and stability" --dry-run --chaos
+python -m pytest -q
 ```
 
-## Comandos
-| Para | Comando |
-|---|---|
-| Simular todo (sin red ni cuota, no escribe en el proyecto) | `python -m src.agent "tu objetivo" --dry-run` |
-| Simular con fallos inyectados (nodo caido, timeouts, respuestas malformadas) | `python -m src.agent "tu objetivo" --dry-run --chaos` |
-| Correr de verdad (necesita un nodo/router Cortensor) | `python -m src.agent "tu objetivo"` |
-| Reanudar tras `paused` | repetir **exactamente el mismo comando** |
-| Reanudar con id explicito | `python -m src.agent "tu objetivo" --run-id mi-run` (usar el mismo `--run-id` siempre) |
-| Tests | `python -m pytest -q` |
+`--chaos` injects a node failure, a timeout and malformed replies; the run should still end with
+`"status": "done"`. Dry-run output is **simulated** and marked `[simulated]`; nothing is written to the project.
 
-Codigos de salida: `0` terminado, `1` fallido, `2` pausado (nodo inalcanzable; checkpoint intacto).
+## How the OpenMinion SDK is used
 
-Sin `--run-id`, el id se deriva del objetivo, asi que repetir el comando continua desde
-`data/minion/checkpoints/<run_id>.json` sin rehacer subtareas ya validadas; un run terminado devuelve su reporte
-sin llamar al SDK. Opciones utiles: `--timeout SEGUNDOS` (por llamada, default 120), `--max-subtasks N`,
-`--state-dir DIR`, `--feedback RUTA`.
+1. **Config.** `src/cortensor_adapter.py` writes its own `data/minion/openminion.json` (`providers.cortensor`)
+   and points `OPENMINION_HOME` / `OPENMINION_DATA_ROOT` there, so SDK state never touches your home folder.
+2. **Agent.** One `openminion.Agent(instructions=..., config_path=..., agent_id="minion")` per run.
+3. **Call.** Every step is `agent.run(prompt, timeout_seconds=..., session_id=...)`, wrapped in a watchdog,
+   exponential backoff with jitter and a circuit breaker (`core/`).
+4. **Telemetry.** Each call goes through `src/sdk_telemetry.py`, which records faults with secrets and local
+   paths removed.
+5. **Plan, execute, synthesize.** `src/orchestrator.py` asks for a plan, runs subtasks in dependency order,
+   validates each answer (re-asking with the exact problems) and builds a report that must cite every subtask.
 
-## Variables de entorno que lee el SDK (openminion 0.1.26)
-El SDK lee solo el entorno del proceso; en modo real `src.agent` carga las `CORTENSOR_*` desde `.env`
-(las del sistema tienen prioridad).
+## Real run
 
-| Variable | Para que |
-|---|---|
-| `CORTENSOR_API_URL` | URL del nodo/router (default `http://127.0.0.1:8080/api/v2/completions`) |
-| `CORTENSOR_API_KEY` | API key (opcional: el proveedor no la exige) |
-| `CORTENSOR_API_MODE`, `CORTENSOR_SESSION_ID`, `CORTENSOR_SESSION_IDS`, `CORTENSOR_SESSION_POOL`, `CORTENSOR_DEDICATED_SESSION_IDS`, `CORTENSOR_EPHEMERAL_SESSION_IDS`, `CORTENSOR_SESSION_PARALLEL_REQUESTS`, `CORTENSOR_SESSION_RETRY_ROUNDS`, `CORTENSOR_MAX_TOKENS` | modo de API, sesiones y limites del router |
-| `OPENMINION_HOME`, `OPENMINION_DATA_ROOT`, `OPENMINION_CONFIG_PATH` | el adaptador las fija hacia `data/minion/` para aislar el estado del SDK (no hace falta tocarlas) |
+You need access to a Cortensor router or the Portal. Put the settings in `.env` (`copy .env.example .env`).
 
-El **modelo** (`gpt-oss-20b` por defecto) y los **timeouts** del proveedor no son variables de entorno:
-estan en `data/minion/openminion.json`, generado por el adaptador.
+| Variable | Required? | Meaning |
+|---|---|---|
+| `CORTENSOR_API_URL` | Yes, unless a router listens on `http://127.0.0.1:8080` | Router or Portal URL |
+| `CORTENSOR_API_KEY` | Only if the endpoint requires it | Sent as `Authorization: Bearer` |
+| `CORTENSOR_SESSION_ID` | Router only; default `1` | Router session |
+| `CORTENSOR_MODEL` | No | Default: `oss-20b` for the Portal URL, else `gpt-oss-20b` |
+| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | No (both or neither) | Progress messages |
 
-## Resiliencia (base `v2-core`)
-Sobre la base de `v2-core` (`core/`: circuit breaker, backoff exponencial con jitter, watchdog, escrituras atomicas) el
-agente nunca muere por un nodo caido: `ProviderChain` reintenta, el orquestador pausa la corrida con checkpoint y
-reintenta cada 30 s, y `SIGINT`/`SIGTERM`/Ctrl+Break guardan el checkpoint y salen con codigo 130 sin dejar locks.
-Endurecimiento frente al SDK (`tests/test_sdk_edge_cases.py`):
-- Lock entre procesos alrededor del arranque del SDK (`bootstrap_lock`): evita `database is locked` al solapar reinicios.
-- `sqlite3.Error` es reintentable; prompts vacios/no-str se rechazan sin llamar al SDK; NUL y surrogates sueltos se limpian;
-  prompts > 200 000 caracteres se recortan.
-- Hallazgos nuevos del SDK (#8, #9, #11, #12, #13) con reproduccion y traceback en `SDK_FEEDBACK.md`; el mas grave:
-  `PRAGMA journal_mode=WAL` antes de `busy_timeout` rompe el arranque de dos procesos sobre el mismo estado.
-- Si el nodo en `127.0.0.1:8080` rechaza conexiones es externo (no levantado): el agente queda en pausa y reanuda solo.
+The other variables in `.env.example` (`API_KEY`, `SUBMIT_URL`, `MARKETS_URL`, `SOURCE_URLS`, ...) belong to the
+`core/` daemons. **The agent does not need them.** Other `CORTENSOR_*` settings read by the SDK are listed there.
 
-## Telegram
-`TELEGRAM_BOT_TOKEN` y `TELEGRAM_CHAT_ID` en `.env` (los dos o ninguno). En `--dry-run` los mensajes solo se imprimen.
+```powershell
+python -m src.agent "your goal" --run-id real-1 --timeout 400 --feedback evidence/real-1/sdk_feedback.md
+```
 
-## Estructura
-`src/agent.py` flujo principal · `src/orchestrator.py` plan/ejecucion/validacion · `src/cortensor_adapter.py`
-reintentos, circuit breaker, aislamiento y checkpoints · `src/sdk_telemetry.py` reporte `SDK_FEEDBACK.md` ·
-`src/dry_run.py` SDK simulado · `core/` base de resiliencia del template.
+- `--timeout 400`: the SDK asks the router for up to 360 s per call; the default deadline (120 s) is shorter.
+- `--feedback`: keeps the versioned `SDK_FEEDBACK.md` unchanged.
+- One agent step can produce several HTTP requests (20 for 5 steps in a local stub check).
+- Portal: the agent uses the SDK's `cortensor` provider in chat-completions mode, while the SDK's own Portal
+  preset uses its `openai` provider. Untested against the live Portal.
+
+## Resume, exit codes and options
+
+Exit codes: `0` done, `1` failed, `2` paused (node unreachable, checkpoint intact), `130` interrupted.
+Without `--run-id` the id is derived from the goal, so repeating the same command resumes from
+`data/minion/checkpoints/<run_id>.json` without redoing validated subtasks; a finished run returns its stored
+report without calling the SDK. Other options: `--max-subtasks N`, `--state-dir DIR`.
+
+## Hackathon notes
+
+- [BUILDING_BLOCKS_TESTED.md](BUILDING_BLOCKS_TESTED.md): what was used, what worked, what did not.
+- [WHAT_WE_LEARNED.md](WHAT_WE_LEARNED.md): product feedback for OpenMinion and Cortensor.
+- [SDK_FEEDBACK.md](SDK_FEEDBACK.md): 12 findings with reproduction, expected and actual behaviour.
+  `python scripts/repro_sdk_findings.py` reproduces #1-#7, #11 and #12; tests cover #8-#10.
+
+## Layout
+
+`src/agent.py` CLI · `src/orchestrator.py` plan, execution, validation · `src/cortensor_adapter.py` SDK wrapper ·
+`src/sdk_telemetry.py` fault report · `src/dry_run.py` simulated SDK · `core/`, `config/`, `scripts/healthcheck.py`,
+`new_track.py` reusable daemon template the agent's resilience layer comes from.
+
+## Dependencies and license
+
+[openminion](https://github.com/openminion/openminion) (Apache-2.0), pydantic, python-dotenv, pytest; see
+`requirements.txt`. This project is under the [MIT License](LICENSE). Developed with AI assistance.

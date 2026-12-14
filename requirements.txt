@@ -1,0 +1,5 @@
+# Tested with Python 3.12 on Windows 11
+openminion==0.1.26
+pydantic==2.14.4
+python-dotenv==1.2.4
+pytest==9.2.0
